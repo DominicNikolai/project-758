@@ -1,0 +1,831 @@
+<div class="scene" data-scene></div>
+
+<style is:global>
+  html,
+  body {
+    height: 100%;
+    margin: 0;
+    background: #000;
+    overflow: hidden;
+  }
+
+  .scene {
+    position: fixed;
+    inset: 0;
+  }
+
+  canvas {
+    display: block;
+  }
+</style>
+
+<script>
+  import {
+    ACESFilmicToneMapping,
+    AdditiveBlending,
+    BufferAttribute,
+    BufferGeometry,
+    Color,
+    ConeGeometry,
+    DataTexture,
+    DirectionalLight,
+    DoubleSide,
+    FogExp2,
+    Group,
+    HemisphereLight,
+    IcosahedronGeometry,
+    LinearFilter,
+    LinearMipmapLinearFilter,
+    MathUtils,
+    Mesh,
+    MeshStandardMaterial,
+    NoColorSpace,
+    NormalBlending,
+    PerspectiveCamera,
+    PMREMGenerator,
+    PointLight,
+    Points,
+    PointsMaterial,
+    RedFormat,
+    RepeatWrapping,
+    Scene,
+    ShaderMaterial,
+    Sprite,
+    SpriteMaterial,
+    SRGBColorSpace,
+    Texture,
+    Timer,
+    Vector2,
+    Vector3,
+    WebGLRenderer,
+    WebGLRenderTarget,
+  } from 'three';
+  import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+  import { ImprovedNoise } from 'three/examples/jsm/math/ImprovedNoise.js';
+  import { HDRLoader } from 'three/examples/jsm/loaders/HDRLoader.js';
+  import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
+  import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
+  import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
+  import { SMAAPass } from 'three/examples/jsm/postprocessing/SMAAPass.js';
+  import GUI from 'lil-gui';
+  import { baseUrl } from '@/utils/functions';
+
+  type TrailSide = 'Nose' | 'Tail';
+
+  interface SceneParams {
+    detail: number;
+    deformAmp: number;
+    deformFreq: number;
+    fbmOctaves: number;
+    fbmGain: number;
+    fbmLacunarity: number;
+    taper: number;
+    hullColor: string;
+    bumpScale: number;
+    roughness: number;
+    noiseScale: number;
+    noiseRepeatX: number;
+    noiseRepeatY: number;
+    smoothing: number;
+    yawDeg: number;
+    trailSide: TrailSide;
+    trailLen: number;
+    trailHeight: number;
+    trailColor: string;
+    glowSide: TrailSide;
+    bloomEnabled: boolean;
+    bloomStrength: number;
+    bloomRadius: number;
+    bloomThreshold: number;
+  }
+
+  const sceneRoot = document.querySelector<HTMLElement>('[data-scene]');
+  if (!sceneRoot) throw new Error('Scene root not found');
+
+  const renderer = new WebGLRenderer({
+    antialias: true,
+    powerPreference: 'high-performance',
+    logarithmicDepthBuffer: true,
+  });
+  renderer.outputColorSpace = SRGBColorSpace;
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  sceneRoot.appendChild(renderer.domElement);
+
+  const scene = new Scene();
+  scene.fog = new FogExp2(0x000000, 0.002);
+  renderer.toneMapping = ACESFilmicToneMapping;
+  renderer.toneMappingExposure = 1.0;
+
+  const pmrem = new PMREMGenerator(renderer);
+  new HDRLoader().load(baseUrl('/assets/studio_small_09_2k.hdr'), (hdr) => {
+    const envTex = pmrem.fromEquirectangular(hdr).texture;
+    scene.environment = envTex;
+    hdr.dispose();
+  });
+
+  const camera = new PerspectiveCamera(
+    60,
+    window.innerWidth / window.innerHeight,
+    0.1,
+    3000,
+  );
+  camera.position.set(0, 3, -13);
+  scene.add(camera);
+
+  const controls = new OrbitControls(camera, renderer.domElement);
+  controls.enableDamping = true;
+  controls.enablePan = false;
+  controls.minDistance = 6;
+  controls.maxDistance = 40;
+  controls.rotateSpeed = 0.6;
+
+  const params: SceneParams = {
+    detail: 20,
+    deformAmp: 0.41,
+    deformFreq: 2.0,
+    fbmOctaves: 5,
+    fbmGain: 0.8,
+    fbmLacunarity: 2.45,
+    taper: 0.0,
+    hullColor: '#262626',
+    bumpScale: 0.44,
+    roughness: 0.4,
+    noiseScale: 12.0,
+    noiseRepeatX: 12.0,
+    noiseRepeatY: 48.0,
+    smoothing: 0.25,
+    yawDeg: -0.8,
+    trailSide: 'Nose',
+    trailLen: 17.0,
+    trailHeight: 2.8,
+    trailColor: '#66ccff',
+    glowSide: 'Nose',
+    bloomEnabled: true,
+    bloomStrength: 0.7,
+    bloomRadius: 0.03,
+    bloomThreshold: 0.12,
+  };
+
+  const gui = new GUI({ title: 'Ship', closeFolders: true });
+  gui.domElement.style.position = 'fixed';
+  gui.domElement.style.top = '12px';
+  gui.domElement.style.right = '12px';
+  gui.domElement.style.bottom = '';
+  gui.add(params, 'detail', 8, 24, 1).name('Detail').onChange(rebuildGeometry);
+  gui
+    .add(params, 'deformAmp', 0, 1, 0.01)
+    .name('Deform Amp')
+    .onChange(() => {
+      updateRock();
+      placeTrailAndGlow();
+    });
+  gui
+    .add(params, 'deformFreq', 0.1, 3.0, 0.01)
+    .name('Deform Freq')
+    .onChange(() => {
+      updateRock();
+      placeTrailAndGlow();
+    });
+  const fbmFolder = gui.addFolder('fBM');
+  fbmFolder
+    .add(params, 'fbmOctaves', 1, 8, 1)
+    .name('Octaves')
+    .onChange(() => {
+      updateRock();
+      placeTrailAndGlow();
+    });
+  fbmFolder
+    .add(params, 'fbmGain', 0.2, 0.95, 0.01)
+    .name('Gain')
+    .onChange(() => {
+      updateRock();
+      placeTrailAndGlow();
+    });
+  fbmFolder
+    .add(params, 'fbmLacunarity', 1.5, 3.5, 0.05)
+    .name('Lacunarity')
+    .onChange(() => {
+      updateRock();
+      placeTrailAndGlow();
+    });
+  gui
+    .add(params, 'taper', 0, 1, 0.01)
+    .name('Taper')
+    .onChange(() => {
+      updateRock();
+      placeTrailAndGlow();
+    });
+  gui
+    .add(params, 'smoothing', 0, 1, 0.01)
+    .name('Smoothing')
+    .onChange(updateRock);
+  gui.add(params, 'yawDeg', -30, 30, 0.1).name('Yaw °').onChange(applyYaw);
+  gui
+    .addColor(params, 'hullColor')
+    .name('Hull Color')
+    .onChange((value: string) => {
+      rockMat.color.set(value);
+    });
+  gui
+    .add(params, 'bumpScale', 0, 3, 0.01)
+    .name('Bump')
+    .onChange((value: number) => {
+      rockMat.bumpScale = value;
+    });
+  gui
+    .add(params, 'roughness', 0, 1, 0.01)
+    .name('Roughness')
+    .onChange((value: number) => {
+      rockMat.roughness = value;
+    });
+  const noiseFolder = gui.addFolder('Noise Tex');
+  noiseFolder
+    .add(params, 'noiseScale', 2, 16, 0.1)
+    .name('Gen Scale')
+    .onChange(regenNoise);
+  noiseFolder
+    .add(params, 'noiseRepeatX', 1, 24, 0.5)
+    .name('Repeat X')
+    .onChange(applyNoiseRepeat);
+  noiseFolder
+    .add(params, 'noiseRepeatY', 2, 64, 1)
+    .name('Repeat Y')
+    .onChange(applyNoiseRepeat);
+  const trailFolder = gui.addFolder('Trail');
+  trailFolder
+    .add(params, 'trailSide', ['Nose', 'Tail'])
+    .name('Side')
+    .onChange(placeTrailAndGlow);
+  trailFolder
+    .add(params, 'trailLen', 6, 40, 0.5)
+    .name('Length')
+    .onChange(placeTrailAndGlow);
+  trailFolder
+    .add(params, 'trailHeight', 0.1, 4, 0.05)
+    .name('Height')
+    .onChange(placeTrailAndGlow);
+  trailFolder
+    .addColor(params, 'trailColor')
+    .name('Color')
+    .onChange((value: string) => {
+      trailMat3D.uniforms.uColor.value.set(value);
+      for (const mesh of trailLayers) {
+        mesh.material.uniforms.uColor.value.set(value);
+      }
+    });
+  trailFolder
+    .add(params, 'glowSide', ['Nose', 'Tail'])
+    .name('Glow Side')
+    .onChange(placeTrailAndGlow);
+  const bloomFolder = gui.addFolder('Bloom');
+  bloomFolder
+    .add(params, 'bloomEnabled')
+    .name('Enabled')
+    .onChange((value: boolean) => {
+      bloomPass.enabled = value;
+    });
+  bloomFolder
+    .add(params, 'bloomStrength', 0, 3, 0.01)
+    .name('Strength')
+    .onChange((value: number) => {
+      bloomPass.strength = value;
+    });
+  bloomFolder
+    .add(params, 'bloomRadius', 0, 2, 0.01)
+    .name('Radius')
+    .onChange((value: number) => {
+      bloomPass.radius = value;
+    });
+  bloomFolder
+    .add(params, 'bloomThreshold', 0, 1, 0.01)
+    .name('Threshold')
+    .onChange((value: number) => {
+      bloomPass.threshold = value;
+    });
+
+  bloomFolder.close();
+  noiseFolder.close();
+  trailFolder.close();
+  fbmFolder.close();
+  gui.close();
+
+  const renderPass = new RenderPass(scene, camera);
+  const bloomPass = new UnrealBloomPass(
+    new Vector2(window.innerWidth, window.innerHeight),
+    params.bloomStrength,
+    params.bloomRadius,
+    params.bloomThreshold,
+  );
+  bloomPass.enabled = params.bloomEnabled;
+
+  const sizeVec = new Vector2();
+  renderer.getSize(sizeVec);
+  const pixelRatio = renderer.getPixelRatio();
+  const targetWidth = Math.floor(sizeVec.x * pixelRatio);
+  const targetHeight = Math.floor(sizeVec.y * pixelRatio);
+  const renderTarget = new WebGLRenderTarget(targetWidth, targetHeight, {
+    depthBuffer: true,
+    stencilBuffer: false,
+  });
+  renderTarget.samples = 8;
+
+  const composer = new EffectComposer(renderer, renderTarget);
+  composer.setPixelRatio(pixelRatio);
+  composer.addPass(renderPass);
+  composer.addPass(bloomPass);
+  const smaaPass = new SMAAPass();
+  composer.addPass(smaaPass);
+
+  const hemi = new HemisphereLight(0x556677, 0x050505, 0.9);
+  const rim = new DirectionalLight(0x7d90ad, 0.9);
+  rim.position.set(-6, 5, -8);
+  const fill = new DirectionalLight(0x334455, 0.7);
+  fill.position.set(6, -2, 8);
+  scene.add(hemi, rim, fill);
+
+  const ship = new Group();
+  scene.add(ship);
+
+  let noiseTex: DataTexture = makeNoiseTexture(2048, 2048, params.noiseScale);
+  noiseTex.wrapS = RepeatWrapping;
+  noiseTex.wrapT = RepeatWrapping;
+  noiseTex.repeat.set(params.noiseRepeatX, params.noiseRepeatY);
+
+  const rockMat = new MeshStandardMaterial({
+    color: new Color(params.hullColor),
+    roughness: params.roughness,
+    metalness: 0.6,
+    envMapIntensity: 1.0,
+    flatShading: false,
+    bumpMap: noiseTex,
+    bumpScale: params.bumpScale,
+    roughnessMap: noiseTex,
+  });
+  rockMat.dithering = true;
+
+  const rock = new Mesh(new IcosahedronGeometry(1.0, params.detail), rockMat);
+  ship.add(rock);
+
+  let rockGeo: BufferGeometry = rock.geometry;
+  let baseGeo: IcosahedronGeometry = new IcosahedronGeometry(
+    1.0,
+    params.detail,
+  );
+  let basePos: Float32Array = new Float32Array(
+    baseGeo.attributes.position.array,
+  );
+
+  updateRock();
+  applyYaw();
+
+  const glowTex = createRadialTextureSoft(512);
+  const glowNear = new Sprite(
+    new SpriteMaterial({
+      map: glowTex,
+      color: 0x66ccff,
+      transparent: true,
+      depthWrite: false,
+      depthTest: true,
+      blending: AdditiveBlending,
+      opacity: 0.45,
+      toneMapped: false,
+    }),
+  );
+  glowNear.scale.set(4.2, 4.2, 4.2);
+  ship.add(glowNear);
+
+  const glowLight = new PointLight(0x66ccff, 2.0, 10.5, 2);
+  glowLight.castShadow = false;
+  ship.add(glowLight);
+
+  const trailGeo3D = new ConeGeometry(0.5, 1.9, 48, 64, true);
+  trailGeo3D.rotateX(Math.PI / 2);
+  trailGeo3D.translate(0, 0, -0.7);
+
+  const trailMat3D = new ShaderMaterial({
+    uniforms: {
+      uTime: { value: 0 },
+      uColor: { value: new Color(params.trailColor) },
+      uScaleXY: { value: 1.0 },
+      uScaleZ: { value: 1.0 },
+      uAlpha: { value: 1.0 },
+    },
+    transparent: true,
+    dithering: true,
+    depthWrite: false,
+    blending: AdditiveBlending,
+    side: DoubleSide,
+    vertexShader: `
+      varying vec3 vPos;
+      void main(){
+        vPos = position;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: `
+      varying vec3 vPos;
+      uniform vec3 uColor;
+      uniform float uTime;
+      uniform float uScaleXY;
+      uniform float uScaleZ;
+      uniform float uAlpha;
+      float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1,311.7))) * 43758.5453123); }
+      float noise(vec2 p){
+        vec2 i = floor(p), f = fract(p);
+        float a = hash(i);
+        float b = hash(i+vec2(1.0,0.0));
+        float c = hash(i+vec2(0.0,1.0));
+        float d = hash(i+vec2(1.0,1.0));
+        vec2 u = f*f*(3.0-2.0*f);
+        return mix(mix(a,b,u.x), mix(c,d,u.x), u.y);
+      }
+      void main(){
+        float z = clamp((0.0 - vPos.z) * uScaleZ, 0.0, 1.0);
+        float r = length(vPos.xy) * uScaleXY / 0.5;
+        float radial = exp(-r*r*2.0);
+        float farFade = 1.0 - smoothstep(0.65, 1.0, z);
+        vec2 q = vPos.xy * uScaleXY * 5.5;
+        float n1 = noise(q + vec2(0.0, uTime*1.2));
+        float n2 = noise(q*1.7 + vec2(3.14, -uTime*1.6));
+        float flame = smoothstep(0.55, 1.0, n1*0.6 + n2*0.55);
+        float core = exp(-r*r*14.0) * exp(-z*14.0) * flame;
+        float lines = 0.0;
+        for (int i=0;i<5;i++){
+          float rr = r - 0.06*float(i);
+          float w = 0.18 - 0.02*float(i);
+          float band = exp(-(rr*rr) / (w*w + 1e-4));
+          float atten = exp(-z * (2.6 + float(i)));
+          float flick = 0.65 + 0.35 * sin(uTime*2.4 + float(i)*1.37);
+          lines += band * atten * flick;
+        }
+        float alpha = clamp((radial * 1.0 + lines*0.32) * farFade + core*1.4, 0.0, 1.0);
+        if(alpha < 0.01) discard;
+        vec3 col = mix(uColor, uColor*1.25 + vec3(0.15,0.20,0.35), core);
+        alpha *= uAlpha;
+        gl_FragColor = vec4(col, alpha);
+      }
+    `,
+  });
+
+  const trailMesh = new Mesh(trailGeo3D, trailMat3D);
+  trailMesh.renderOrder = 2;
+  ship.add(trailMesh);
+
+  const trailLayers: Mesh<ConeGeometry, ShaderMaterial>[] = [trailMesh];
+
+  function makeTrailLayer(alpha: number): Mesh<ConeGeometry, ShaderMaterial> {
+    const material = trailMat3D.clone();
+    material.uniforms.uAlpha.value = alpha;
+    const mesh = new Mesh(trailGeo3D, material);
+    mesh.renderOrder = 2;
+    ship.add(mesh);
+    trailLayers.push(mesh);
+    return mesh;
+  }
+
+  makeTrailLayer(0.9);
+  makeTrailLayer(0.7);
+  makeTrailLayer(0.5);
+  const trailHaloMaterial = trailMat3D.clone();
+  trailHaloMaterial.uniforms.uAlpha.value = 0.18;
+  const trailHalo = new Mesh(trailGeo3D, trailHaloMaterial);
+  trailHalo.renderOrder = 1;
+  ship.add(trailHalo);
+  trailLayers.push(trailHalo);
+
+  const SPEED = 36;
+  const PARTICLE_COUNT = 5000;
+  const STAR_COUNT = 4500;
+
+  const box = { x: 24, y: 12, zFront: 2, zBack: -140 };
+  const particleGeometry = new BufferGeometry();
+  const particlePositions = new Float32Array(PARTICLE_COUNT * 3);
+  const particleVelocities = new Float32Array(PARTICLE_COUNT);
+  for (let i = 0; i < PARTICLE_COUNT; i++) {
+    const i3 = i * 3;
+    particlePositions[i3] = (Math.random() - 0.5) * box.x * 2;
+    particlePositions[i3 + 1] = (Math.random() - 0.5) * box.y * 2;
+    particlePositions[i3 + 2] =
+      box.zBack + Math.random() * (box.zFront - box.zBack);
+    particleVelocities[i] = SPEED * 0.6 + Math.random() * SPEED * 0.8;
+  }
+  particleGeometry.setAttribute(
+    'position',
+    new BufferAttribute(particlePositions, 3),
+  );
+  const discTex = createDiscTexture(64);
+  const particleMaterial = new PointsMaterial({
+    size: 0.065,
+    color: 0x9fa4ad,
+    map: discTex,
+    alphaTest: 0.2,
+    transparent: true,
+    depthWrite: false,
+    blending: NormalBlending,
+  });
+  particleMaterial.dithering = true;
+  const particles = new Points(particleGeometry, particleMaterial);
+  scene.add(particles);
+
+  const starGeometry = new BufferGeometry();
+  const starPositions = new Float32Array(STAR_COUNT * 3);
+  const rMin = 200;
+  const rMax = 700;
+  for (let i = 0; i < STAR_COUNT; i++) {
+    const i3 = i * 3;
+    const radius = MathUtils.lerp(rMin, rMax, Math.random());
+    const theta = Math.acos(MathUtils.clamp(1 - 2 * Math.random(), -1, 1));
+    const phi = Math.random() * Math.PI * 2;
+    starPositions[i3] = radius * Math.sin(theta) * Math.cos(phi);
+    starPositions[i3 + 1] = radius * Math.cos(theta);
+    starPositions[i3 + 2] = radius * Math.sin(theta) * Math.sin(phi);
+  }
+  starGeometry.setAttribute('position', new BufferAttribute(starPositions, 3));
+  const starMaterial = new PointsMaterial({
+    size: 1.2,
+    color: 0xd6e4ff,
+    depthWrite: false,
+    map: discTex,
+    alphaTest: 0.1,
+    transparent: true,
+  });
+  starMaterial.dithering = true;
+  const stars = new Points(starGeometry, starMaterial);
+  scene.add(stars);
+
+  placeTrailAndGlow();
+
+  const timer = new Timer();
+  timer.connect(document);
+
+  function animate(): void {
+    timer.update();
+    const dt = Math.min(timer.getDelta(), 0.033);
+    const elapsed = timer.getElapsed();
+
+    const particleArray = particleGeometry.attributes.position.array;
+    for (let i = 0; i < PARTICLE_COUNT; i++) {
+      const i3 = i * 3;
+      particleArray[i3 + 2] += particleVelocities[i] * dt;
+      particleArray[i3] += (Math.random() - 0.5) * 0.02;
+      particleArray[i3 + 1] += (Math.random() - 0.5) * 0.02;
+      if (particleArray[i3 + 2] > box.zFront) {
+        particleArray[i3 + 2] = box.zBack - Math.random() * 40;
+        particleArray[i3] = (Math.random() - 0.5) * box.x * 2;
+        particleArray[i3 + 1] = (Math.random() - 0.5) * box.y * 2;
+      }
+    }
+    particleGeometry.attributes.position.needsUpdate = true;
+
+    const starArray = starGeometry.attributes.position.array;
+    const starDrift = SPEED * 0.2 * dt;
+    for (let i = 0; i < STAR_COUNT; i++) {
+      const i3 = i * 3;
+      starArray[i3 + 2] += starDrift;
+      if (starArray[i3 + 2] > rMax) {
+        starArray[i3 + 2] = -rMax;
+        starArray[i3] = (Math.random() - 0.5) * rMax * 2;
+        starArray[i3 + 1] = (Math.random() - 0.5) * rMax * 2;
+      }
+    }
+    starGeometry.attributes.position.needsUpdate = true;
+
+    for (const mesh of trailLayers) {
+      mesh.material.uniforms.uTime.value = elapsed;
+    }
+
+    controls.target.copy(ship.position);
+    controls.update();
+
+    composer.render();
+    requestAnimationFrame(animate);
+  }
+  requestAnimationFrame(animate);
+
+  window.addEventListener('resize', () => {
+    const pr = Math.min(window.devicePixelRatio, 2);
+    renderer.setPixelRatio(pr);
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    camera.aspect = window.innerWidth / window.innerHeight;
+    camera.updateProjectionMatrix();
+    composer.setPixelRatio(pr);
+    composer.setSize(window.innerWidth, window.innerHeight);
+    bloomPass.setSize(window.innerWidth, window.innerHeight);
+    smaaPass.setSize(window.innerWidth * pr, window.innerHeight * pr);
+  });
+
+  function updateRock(): void {
+    const inoise = new ImprovedNoise();
+    const pos = rockGeo.getAttribute('position') as BufferAttribute;
+    const v = new Vector3();
+    const n = new Vector3();
+
+    const fbm = (x: number, y: number, z: number): number => {
+      let amp = 1.0;
+      let freq = params.deformFreq;
+      let sum = 0.0;
+      for (let o = 0; o < params.fbmOctaves; o++) {
+        sum += amp * inoise.noise(x * freq, y * freq, z * freq);
+        amp *= params.fbmGain;
+        freq *= params.fbmLacunarity;
+      }
+      return sum;
+    };
+
+    const fbmSmooth = (x: number, y: number, z: number): number => {
+      if (params.smoothing <= 0.0) return fbm(x, y, z);
+      const r0 = 0.35;
+      const rad = (r0 * params.smoothing) / Math.max(params.deformFreq, 0.0001);
+      const k0 = fbm(x, y, z);
+      const k1 =
+        (fbm(x + rad, y, z) +
+          fbm(x - rad, y, z) +
+          fbm(x, y + rad, z) +
+          fbm(x, y - rad, z) +
+          fbm(x, y, z + rad) +
+          fbm(x, y, z - rad)) /
+        6.0;
+      return MathUtils.lerp(k0, k1, params.smoothing);
+    };
+
+    for (let i = 0; i < pos.count; i++) {
+      const i3 = i * 3;
+      v.set(basePos[i3], basePos[i3 + 1], basePos[i3 + 2]);
+      v.set(v.x * 0.65, v.y * 0.55, v.z * 8.3);
+      const axial = Math.min(Math.abs(v.z) / 8.3, 1.0);
+      const taper = 1.0 - params.taper * axial * axial;
+      v.x *= taper;
+      v.y *= taper;
+      const k = fbmSmooth(v.x, v.y, v.z);
+      const ridge = 1.0 - Math.abs(fbm(v.x * 0.6, v.y * 0.6, v.z * 0.6));
+      n.copy(v).normalize();
+      const amp = params.deformAmp * (0.7 + 0.6 * ridge) * (1.0 - 0.25 * axial);
+      v.addScaledVector(n, amp * k);
+      pos.setXYZ(i, v.x, v.y, v.z);
+    }
+    pos.needsUpdate = true;
+    rockGeo.computeVertexNormals();
+    rockGeo.computeBoundingBox();
+  }
+
+  function placeTrailAndGlow(): void {
+    rockGeo.computeBoundingBox();
+    const bb = rockGeo.boundingBox;
+    if (!bb) throw new Error('Missing bounding box');
+    const tailZ = bb.min.z;
+    const headZ = bb.max.z;
+
+    const trailAtNose = params.trailSide === 'Nose';
+    const inset = 0.06;
+    const trailOriginZ = trailAtNose ? headZ - inset : tailZ + inset;
+    const length = Math.max(0.1, params.trailLen);
+    const radiusX = Math.max(0.05, params.trailHeight);
+    const factors = [1.0, 0.75, 0.5, 0.3, 1.25];
+    trailLayers.forEach((mesh, i) => {
+      mesh.rotation.set(0, trailAtNose ? Math.PI : 0, 0);
+      mesh.position.set(0, 0, trailOriginZ);
+      const factor = factors[i] || 1.0;
+      mesh.scale.set(radiusX * factor, radiusX * factor, length);
+      mesh.material.uniforms.uScaleXY.value = Math.abs(mesh.scale.x);
+      mesh.material.uniforms.uScaleZ.value = Math.abs(mesh.scale.z);
+    });
+
+    const glowAtNose = params.glowSide === 'Nose';
+    const glowOriginZ = glowAtNose ? headZ - inset : tailZ + inset;
+    const glowDirection = glowAtNose ? 1 : -1;
+    glowNear.position.set(0, 0, glowOriginZ + 0.15 * glowDirection);
+    glowLight.position.set(0, 0, glowOriginZ + 0.2 * glowDirection);
+  }
+
+  function applyYaw(): void {
+    ship.rotation.y = MathUtils.degToRad(params.yawDeg);
+  }
+
+  function rebuildGeometry(): void {
+    const newBase = new IcosahedronGeometry(1.0, params.detail);
+    const newRock = newBase.clone();
+    baseGeo.dispose();
+    rockGeo.dispose();
+    baseGeo = newBase;
+    basePos = new Float32Array(baseGeo.attributes.position.array);
+    rock.geometry = newRock;
+    rockGeo = rock.geometry;
+    updateRock();
+    placeTrailAndGlow();
+  }
+
+  function regenNoise(): void {
+    noiseTex.dispose();
+    noiseTex = makeNoiseTexture(1024, 1024, params.noiseScale);
+    noiseTex.wrapS = RepeatWrapping;
+    noiseTex.wrapT = RepeatWrapping;
+    applyNoiseRepeat();
+    rockMat.bumpMap = noiseTex;
+    rockMat.roughnessMap = noiseTex;
+    rockMat.needsUpdate = true;
+  }
+
+  function applyNoiseRepeat(): void {
+    noiseTex.repeat.set(params.noiseRepeatX, params.noiseRepeatY);
+    noiseTex.needsUpdate = true;
+  }
+
+  function createRadialTextureSoft(size = 4096): Texture {
+    const canvas = document.createElement('canvas');
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('2D canvas context unavailable');
+    const gradient = ctx.createRadialGradient(
+      size / 2,
+      size / 2,
+      size * 0.02,
+      size / 2,
+      size / 2,
+      size * 0.5,
+    );
+    gradient.addColorStop(0.0, 'rgba(255,255,255,0.95)');
+    gradient.addColorStop(0.15, 'rgba(150,205,255,0.45)');
+    gradient.addColorStop(0.4, 'rgba(90,170,255,0.20)');
+    gradient.addColorStop(1.0, 'rgba(0,0,0,0)');
+    ctx.fillStyle = gradient;
+    ctx.fillRect(0, 0, size, size);
+    const tex = new Texture(canvas);
+    tex.needsUpdate = true;
+    tex.generateMipmaps = true;
+    tex.minFilter = LinearMipmapLinearFilter;
+    tex.magFilter = LinearFilter;
+    tex.anisotropy = renderer.capabilities.getMaxAnisotropy();
+    return tex;
+  }
+
+  function createDiscTexture(size = 64): Texture {
+    const canvas = document.createElement('canvas');
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) throw new Error('2D canvas context unavailable');
+    ctx.clearRect(0, 0, size, size);
+    const gradient = ctx.createRadialGradient(
+      size / 2,
+      size / 2,
+      0,
+      size / 2,
+      size / 2,
+      size / 2,
+    );
+    gradient.addColorStop(0, 'rgba(255,255,255,1)');
+    gradient.addColorStop(0.7, 'rgba(255,255,255,0.9)');
+    gradient.addColorStop(1, 'rgba(255,255,255,0)');
+    ctx.fillStyle = gradient;
+    ctx.beginPath();
+    ctx.arc(size / 2, size / 2, size / 2, 0, Math.PI * 2);
+    ctx.fill();
+    const tex = new Texture(canvas);
+    tex.needsUpdate = true;
+    return tex;
+  }
+
+  function makeNoiseTexture(w = 512, h = 512, scale = 3.0): DataTexture {
+    const inoise = new ImprovedNoise();
+    const size = w * h;
+    const data = new Uint8Array(size);
+    let i = 0;
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const nx = (x / w - 0.5) * scale;
+        const ny = (y / h - 0.5) * scale;
+        const r = Math.hypot(nx, ny);
+        const ang = Math.atan2(ny, nx);
+        const sx = Math.cos(ang) * (0.5 + r);
+        const sy = Math.sin(ang) * (0.5 + r);
+        const val = inoise.noise(sx * 2.6, sy * 2.6, 0.8);
+        data[i++] = Math.floor((val * 0.5 + 0.5) * 255);
+      }
+    }
+    const tex = new DataTexture(data, w, h, RedFormat);
+    tex.needsUpdate = true;
+    tex.generateMipmaps = true;
+    tex.minFilter = LinearMipmapLinearFilter;
+    tex.magFilter = LinearFilter;
+    tex.anisotropy = renderer.capabilities.getMaxAnisotropy();
+    tex.colorSpace = NoColorSpace;
+    return tex;
+  }
+
+  console.assert(renderer.getPixelRatio() <= 2, 'DPR capped at 2');
+  console.assert(params.yawDeg === -0.8, 'Default yaw should be -0.8');
+  console.assert(
+    trailLayers.length >= 4,
+    'Trail should have layered blur setup',
+  );
+  console.assert(
+    typeof placeTrailAndGlow === 'function',
+    'placeTrailAndGlow exists',
+  );
+  console.assert(
+    glowNear.material.depthTest === true,
+    'Glow must respect depthTest',
+  );
+</script>
